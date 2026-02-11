@@ -1,0 +1,1024 @@
+/**
+ * CivicStack Proxy Worker (Congress.gov + FedReg + SEC + Census + FRED + Google Civic)
+ * + CivicStack Impact Engine (Profile → Exposure → Bill Impact)
+ *
+ * REQUIRED SECRETS:
+ * - CONGRESS_API_KEY
+ * - CENSUS_API_KEY
+ *
+ * OPTIONAL SECRETS:
+ * - FRED_API_KEY
+ * - GOOGLE_CIVIC_API_KEY
+ *
+ * OPTIONAL VARS:
+ * - IMPACT_USE_MOCK_BILLS = "true" | "false"   (default: false)
+ *
+ * REQUIRED BINDINGS:
+ * - USER_PROFILE_KV (KV Namespace)  // stores compiled profiles
+ *
+ * Notes:
+ * - SEC requires a proper User-Agent header.
+ * - All endpoints return JSON on success AND on errors (no HTML leakage).
+ */
+
+const VERSION = "civicstack-v7-proxy+impact-engine";
+
+const CORS_HEADERS = {
+  "Access-Control-Allow-Origin": "*",
+  "Access-Control-Allow-Methods": "GET,POST,OPTIONS",
+  "Access-Control-Allow-Headers": "Content-Type, Authorization",
+};
+
+function json(data, status = 200, extraHeaders = {}) {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: {
+      "Content-Type": "application/json; charset=utf-8",
+      ...CORS_HEADERS,
+      ...extraHeaders,
+    },
+  });
+}
+
+function badRequest(message, details) {
+  return json({ error: message, details }, 400);
+}
+
+async function fetchWithCache(ctx, cacheKeyUrl, upstreamUrl, init = {}, ttlSeconds = 300) {
+  const cache = caches.default;
+  const cacheReq = new Request(cacheKeyUrl, { method: "GET" });
+
+  const cached = await cache.match(cacheReq);
+  if (cached) return cached.clone();
+
+  const res = await fetch(upstreamUrl, init);
+
+  if (res.ok) {
+    const headers = new Headers(res.headers);
+    headers.set("Cache-Control", `public, max-age=${ttlSeconds}`);
+
+    const cacheable = new Response(res.clone().body, {
+      status: res.status,
+      statusText: res.statusText,
+      headers,
+    });
+
+    ctx.waitUntil(cache.put(cacheReq, cacheable.clone()));
+    return cacheable;
+  }
+
+  return res;
+}
+
+async function readTextSafe(res) {
+  try {
+    return await res.text();
+  } catch {
+    return "";
+  }
+}
+
+async function readJsonSafe(res) {
+  const text = await readTextSafe(res);
+  try {
+    return JSON.parse(text);
+  } catch {
+    // If upstream returns HTML or invalid JSON, wrap it.
+    return {
+      _nonJsonUpstream: true,
+      upstreamContentType: res.headers.get("content-type"),
+      upstreamTextSnippet: text.slice(0, 800),
+    };
+  }
+}
+
+// ✅ FedReg fields[] must be appended individually
+function appendFedRegFields(params) {
+  [
+    "title",
+    "type",
+    "document_number",
+    "publication_date",
+    "html_url",
+    "pdf_url",
+    "agencies",
+    "abstract",
+    "significant",
+    "effective_on",
+  ].forEach((f) => params.append("fields[]", f));
+}
+
+// ✅ FedReg date filtering uses publication_date (not published_on)
+function setFedRegDateWindow(params, startISO, endISO) {
+  params.set("conditions[publication_date][gte]", startISO);
+  params.set("conditions[publication_date][lte]", endISO);
+}
+
+function normalizeCIK(cik) {
+  const digits = String(cik || "").replace(/\D/g, "");
+  if (!digits) return null;
+  return digits.padStart(10, "0");
+}
+
+/* =========================================================
+   IMPACT ENGINE - deterministic profile + scoring
+   ========================================================= */
+
+function clamp(n, min, max) {
+  return Math.max(min, Math.min(max, n));
+}
+
+function uniq(arr) {
+  return Array.from(new Set(arr.filter(Boolean)));
+}
+
+function compileExposureVector(questionnaire) {
+  const geo = questionnaire.geo || {};
+  const life_domains = questionnaire.life_domains || {};
+
+  const exposureGraph = {
+    geo: {
+      state: questionnaire.state || geo.state || "CA",
+      county: questionnaire.county || geo.county,
+      zip: questionnaire.zip || geo.zip,
+    },
+    life_domains,
+    industry_exposure: questionnaire.industry_exposure || [],
+    income_band: questionnaire.income_band || "unknown",
+    assets: questionnaire.assets || {},
+    dependencies: questionnaire.dependencies || {},
+    preferences: questionnaire.preferences || {},
+  };
+
+  const exposures = [];
+
+  // Housing
+  const h = life_domains.housing;
+  if (h === "renter") exposures.push({ type: "housing.renter", weight: 0.9 });
+  if (h === "homeowner") exposures.push({ type: "housing.homeowner", weight: 0.8 });
+  if (h === "landlord") exposures.push({ type: "housing.landlord", weight: 0.8 });
+
+  // Employment
+  const e = life_domains.employment;
+  if (e === "w2") exposures.push({ type: "employment.w2", weight: 0.7 });
+  if (e === "1099") exposures.push({ type: "employment.1099", weight: 0.8 });
+  if (e === "business_owner") exposures.push({ type: "employment.business_owner", weight: 0.9 });
+
+  // Education
+  const edu = life_domains.education;
+  if (edu === "student") exposures.push({ type: "education.student", weight: 0.9 });
+  if (edu === "parent") exposures.push({ type: "education.parent", weight: 0.7 });
+
+  // Healthcare
+  const hc = life_domains.healthcare;
+  if (hc) exposures.push({ type: `healthcare.${hc}`, weight: 0.75 });
+
+  // Assets / dependencies
+  if (exposureGraph.assets?.has_student_loans) exposures.push({ type: "assets.has_student_loans", weight: 0.95 });
+  if (exposureGraph.dependencies?.has_disability) exposures.push({ type: "dependencies.has_disability", weight: 0.8 });
+  if (exposureGraph.dependencies?.has_children) exposures.push({ type: "dependencies.has_children", weight: 0.7 });
+
+  // Preferences (optional)
+  if (exposureGraph.preferences?.cares_about_public_safety) exposures.push({ type: "pref.public_safety", weight: 0.4 });
+  if (exposureGraph.preferences?.cares_about_climate) exposures.push({ type: "pref.climate", weight: 0.4 });
+
+  return { exposureGraph, exposures };
+}
+
+const TOPIC_KEYWORDS = {
+  housing: ["housing", "tenant", "rent", "eviction", "mortgage", "voucher"],
+  taxes: ["tax", "irs", "deduction", "withholding", "tax credit"],
+  health: ["health", "medicare", "medicaid", "insurance", "cms", "hospital", "clinic"],
+  education: ["education", "student", "loan", "fafsa", "pell", "school", "university"],
+  labor: ["labor", "wage", "overtime", "union", "contractor", "classification"],
+  small_business: ["small business", "sba", "licensing", "permit", "compliance"],
+  safety: ["crime", "police", "public safety", "justice", "sentencing", "firearm"],
+};
+
+const ENTITY_HINTS = [
+  "IRS",
+  "Internal Revenue Service",
+  "HUD",
+  "Department of Housing and Urban Development",
+  "CMS",
+  "Medicare",
+  "Medicaid",
+  "Department of Education",
+  "ED",
+  "SBA",
+  "SSA",
+  "VA",
+  "Department of Veterans Affairs",
+];
+
+function deterministicTags(bill) {
+  const textLower = `${bill.title || ""} ${bill.summary || ""} ${bill.latest_action || ""}`.toLowerCase();
+  const topics = [];
+  for (const [topic, kws] of Object.entries(TOPIC_KEYWORDS)) {
+    if (kws.some((k) => textLower.includes(k))) topics.push(topic);
+  }
+  const entities = [];
+  for (const e of ENTITY_HINTS) {
+    if (textLower.includes(e.toLowerCase())) entities.push(e);
+  }
+  return { textLower, topics, entities };
+}
+
+const IMPACT_RULES = [
+  {
+    id: "housing_rent_tenant",
+    triggers: { topics: ["housing"], keywords: ["rent", "tenant", "eviction", "rent control", "affordable housing", "voucher"] },
+    affected_exposures: ["housing.renter"],
+    domain: "housing",
+    magnitude: 4,
+    direction: "mixed",
+    explanation: "Affects rental housing policy (rent, tenant protections, vouchers) that may impact your housing costs or stability.",
+  },
+  {
+    id: "income_tax_changes",
+    triggers: { topics: ["taxes"], entities: ["IRS", "Internal Revenue Service"], keywords: ["income tax", "tax bracket", "standard deduction", "withholding", "tax credit"] },
+    affected_exposures: ["employment.w2", "employment.1099", "employment.business_owner"],
+    domain: "taxes",
+    magnitude: 5,
+    direction: "mixed",
+    explanation: "Changes federal tax rules that can affect your take-home pay or annual tax bill.",
+  },
+  {
+    id: "student_loans_aid",
+    triggers: { topics: ["education"], entities: ["Department of Education", "ED"], keywords: ["student loan", "fafsa", "pell grant", "income-driven repayment", "idr"] },
+    affected_exposures: ["assets.has_student_loans", "education.student", "education.parent"],
+    domain: "education",
+    magnitude: 5,
+    direction: "helps",
+    explanation: "Changes federal student aid or repayment programs that may affect your education costs or loan payments.",
+  },
+  {
+    id: "medicare_medicaid",
+    triggers: { topics: ["health"], entities: ["CMS", "Medicare", "Medicaid"], keywords: ["coverage", "premium", "copay", "eligibility", "benefit", "provider reimbursement"] },
+    affected_exposures: ["healthcare.medicare", "healthcare.medicaid", "healthcare.marketplace", "healthcare.employer"],
+    domain: "health",
+    magnitude: 4,
+    direction: "mixed",
+    explanation: "Updates health coverage rules that can affect eligibility, costs, benefits, or provider access.",
+  },
+  {
+    id: "labor_wages_contractors",
+    triggers: { topics: ["labor"], keywords: ["minimum wage", "overtime", "classification", "independent contractor", "union", "collective bargaining"] },
+    affected_exposures: ["employment.w2", "employment.1099"],
+    domain: "labor",
+    magnitude: 4,
+    direction: "mixed",
+    explanation: "Could change wages, overtime, or contractor classification rules that affect your work income or protections.",
+  },
+];
+
+function matchRules({ billTextLower, billTopics, billEntities, userExposureTypes }) {
+  const matches = [];
+  for (const rule of IMPACT_RULES) {
+    const kw = rule.triggers.keywords || [];
+    const topics = rule.triggers.topics || [];
+    const entities = rule.triggers.entities || [];
+
+    const keywordHit = kw.length ? kw.some((k) => billTextLower.includes(k.toLowerCase())) : true;
+    const topicHit = topics.length ? topics.some((t) => billTopics.includes(t)) : true;
+    const entityHit = entities.length ? entities.some((e) => billEntities.includes(e)) : true;
+
+    const exposureHit = rule.affected_exposures.some((ex) => userExposureTypes.has(ex));
+    if (keywordHit && topicHit && entityHit && exposureHit) matches.push(rule);
+  }
+  return matches;
+}
+
+const LIKELIHOOD = {
+  introduced: 0.2,
+  passed_house: 0.5,
+  passed_senate: 0.6,
+  passed_both: 0.8,
+  enacted: 1.0,
+};
+
+function relevanceFromMatches(count) {
+  if (count <= 0) return 0;
+  if (count === 1) return 0.55;
+  if (count === 2) return 0.75;
+  return 0.9;
+}
+
+function immediacyFromDates(effective_dates) {
+  if (!effective_dates || !effective_dates.length) return 0.6;
+  const now = new Date();
+  let best = 0.3;
+  for (const d of effective_dates) {
+    const dt = new Date(d);
+    if (isNaN(dt.getTime())) continue;
+    const diffDays = (dt.getTime() - now.getTime()) / (1000 * 60 * 60 * 24);
+    if (diffDays <= 90) best = Math.max(best, 1.0);
+    else if (diffDays <= 180) best = Math.max(best, 0.8);
+    else best = Math.max(best, 0.4);
+  }
+  return best;
+}
+
+function directionFromMatches(matches) {
+  if (!matches.length) return "unclear";
+  const dirs = new Set(matches.map((m) => m.direction));
+  if (dirs.size === 1) return matches[0].direction;
+  if (dirs.has("mixed")) return "mixed";
+  if (dirs.has("helps") && dirs.has("hurts")) return "mixed";
+  return "unclear";
+}
+
+function scoreBillImpact(bill, matches) {
+  const relevance = relevanceFromMatches(matches.length);
+  const magnitude = matches.length ? clamp(Math.max(...matches.map((m) => m.magnitude)), 1, 5) : 0;
+  const likelihood = LIKELIHOOD[bill.status] ?? 0.2;
+  const immediacy = immediacyFromDates(bill.effective_dates);
+
+  const impact_score = Math.round(100 * relevance * (magnitude / 5) * likelihood * immediacy);
+  const impact_direction = directionFromMatches(matches);
+
+  const top_reasons = matches.slice(0, 3).map((m) => m.explanation);
+  const domainMax = new Map();
+  for (const m of matches) domainMax.set(m.domain, Math.max(domainMax.get(m.domain) || 0, m.magnitude));
+  const affected_domains = Array.from(domainMax.entries()).map(([domain, mag]) => ({
+    domain,
+    score: Math.round((mag / 5) * 100),
+  }));
+
+  return {
+    bill_id: String(bill.bill_id),
+    title: bill.title || "",
+    status: bill.status || "introduced",
+    last_action_date: bill.last_action_date || "",
+    impact_score,
+    impact_direction,
+    top_reasons: top_reasons.length ? top_reasons : ["No direct match to your profile yet (rules still expanding)."],
+    affected_domains,
+    what_to_do_next: impact_score >= 70 ? ["track", "watch amendment"] : ["track"],
+    who_it_affects_like_you: [],
+    sources: bill.sources || { text_url: bill.full_text_url || "", summary_url: bill.full_text_url || "" },
+  };
+}
+
+async function kvGetProfile(env, userId) {
+  if (!env.USER_PROFILE_KV) return null;
+  const raw = await env.USER_PROFILE_KV.get(`profile:${userId}`);
+  if (!raw) return null;
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return null;
+  }
+}
+
+async function kvPutProfile(env, userId, payload) {
+  if (!env.USER_PROFILE_KV) throw new Error("Missing USER_PROFILE_KV binding");
+  await env.USER_PROFILE_KV.put(`profile:${userId}`, JSON.stringify(payload));
+}
+
+function mockBills() {
+  return [
+    {
+      bill_id: "hr1234-118",
+      congress: 118,
+      title: "Affordable Housing and Tenant Protections Act",
+      summary: "Expands tenant protections and funding for affordable housing.",
+      latest_action: "Referred to the House Committee on Financial Services",
+      status: "introduced",
+      last_action_date: "2026-02-02",
+      full_text_url: "https://example.com/hr1234",
+      sources: { text_url: "https://example.com/hr1234", summary_url: "https://example.com/hr1234#summary" },
+    },
+    {
+      bill_id: "s88-118",
+      congress: 118,
+      title: "Student Loan Simplification and Relief Act",
+      summary: "Modifies income-driven repayment and streamlines FAFSA.",
+      latest_action: "Passed Senate",
+      status: "passed_senate",
+      last_action_date: "2026-01-20",
+      full_text_url: "https://example.com/s88",
+      sources: { text_url: "https://example.com/s88", summary_url: "https://example.com/s88#summary" },
+    },
+    {
+      bill_id: "hr900-118",
+      congress: 118,
+      title: "Overtime and Worker Classification Modernization Act",
+      summary: "Updates overtime rules and clarifies independent contractor classification.",
+      latest_action: "Reported by committee",
+      status: "passed_house",
+      last_action_date: "2026-01-29",
+      full_text_url: "https://example.com/hr900",
+      sources: { text_url: "https://example.com/hr900", summary_url: "https://example.com/hr900#summary" },
+    },
+  ];
+}
+
+/**
+ * Fetch bills for impact scoring.
+ * Uses mock if IMPACT_USE_MOCK_BILLS=true, otherwise pulls from your existing Congress.gov proxy logic.
+ */
+async function fetchBillsForImpact(requestUrl, env, ctx) {
+  const useMock = String(env.IMPACT_USE_MOCK_BILLS || "").toLowerCase() === "true";
+  if (useMock) return mockBills();
+
+  // Reuse Congress.gov list endpoint to avoid reinventing.
+  const CONGRESS_API_KEY = env.CONGRESS_API_KEY || null;
+  if (!CONGRESS_API_KEY) return mockBills(); // fail-soft for UI
+
+  const url = new URL(requestUrl);
+  const congress = url.searchParams.get("congress") || "118";
+  const limit = url.searchParams.get("limit") || "20";
+  const offset = url.searchParams.get("offset") || "0";
+
+  const upstream =
+    `https://api.congress.gov/v3/bill/${encodeURIComponent(congress)}` +
+    `?format=json&limit=${encodeURIComponent(limit)}` +
+    `&offset=${encodeURIComponent(offset)}` +
+    `&api_key=${encodeURIComponent(CONGRESS_API_KEY)}`;
+
+  const cacheKeyUrl = `${url.origin}/__cache__/impact/bills?v=${VERSION}&congress=${congress}&limit=${limit}&offset=${offset}`;
+
+  const res = await fetchWithCache(ctx, cacheKeyUrl, upstream, { method: "GET" }, 300);
+
+  if (!res.ok) return mockBills();
+
+  const parsed = await res.json().catch(() => null);
+
+  // Congress.gov shape varies; normalize to minimal fields needed.
+  // Try common shapes: { bills: [...] } or { bill: [...] }
+  const list = parsed?.bills || parsed?.bill || parsed?.results || [];
+  if (!Array.isArray(list) || !list.length) return mockBills();
+
+  return list.map((b) => ({
+    bill_id: b?.bill?.billNumber
+      ? `${String(b.bill.billType || "bill").toLowerCase()}${b.bill.billNumber}-${congress}`
+      : (b?.bill_id || b?.number || b?.billNumber || ""),
+    congress: Number(congress),
+    title: b?.title || b?.bill?.title || "",
+    summary: b?.summary || b?.description || "",
+    latest_action: b?.latestAction?.text || b?.latestAction || "",
+    status: (b?.latestAction ? "introduced" : "introduced"), // you can refine later
+    last_action_date: b?.latestAction?.actionDate || "",
+    full_text_url: b?.url || b?.bill?.url || "",
+    sources: { text_url: b?.url || "", summary_url: b?.url || "" },
+  }));
+}
+
+/* =========================================================
+   MAIN HANDLER
+   ========================================================= */
+
+export default {
+  async fetch(request, env, ctx) {
+    const url = new URL(request.url);
+
+    // CORS preflight
+    if (request.method === "OPTIONS") {
+      return new Response(null, { status: 204, headers: CORS_HEADERS });
+    }
+
+    // Health
+    if (url.pathname === "/" || url.pathname === "/health") {
+      return json({ status: "ok", service: "civicstack-proxy", version: VERSION });
+    }
+
+    // Endpoint inventory (for Figma/frontend auto-detect)
+    if (url.pathname === "/meta/endpoints") {
+      return json({
+        version: VERSION,
+        endpoints: [
+          "/api/bills",
+          "/api/members",
+          "/api/fedreg/recent",
+          "/api/fedreg/search",
+          "/api/fedreg/agency",
+          "/api/sec/companyfacts",
+          "/api/census/acs5",
+          "/api/fred/series",
+          "/api/civic/representatives",
+          // Impact Engine
+          "/api/profile/compile",
+          "/api/bills/personalized",
+          "/api/bills/impact/:bill_id",
+        ],
+        env: {
+          hasCongressKey: Boolean(env.CONGRESS_API_KEY),
+          hasCensusKey: Boolean(env.CENSUS_API_KEY),
+          hasFredKey: Boolean(env.FRED_API_KEY),
+          hasGoogleCivicKey: Boolean(env.GOOGLE_CIVIC_API_KEY),
+          hasProfileKV: Boolean(env.USER_PROFILE_KV),
+          impactUseMockBills: String(env.IMPACT_USE_MOCK_BILLS || "").toLowerCase() === "true",
+        },
+      });
+    }
+
+    /* =========================
+       IMPACT ENGINE ENDPOINTS
+       ========================= */
+
+    // POST /api/profile/compile
+    if (url.pathname === "/api/profile/compile" && request.method === "POST") {
+      let body = null;
+      try {
+        body = await request.json();
+      } catch {
+        return badRequest("Invalid JSON body");
+      }
+
+      const user_id = body?.user_id || "demo_user";
+      const { exposureGraph, exposures } = compileExposureVector(body);
+
+      const payload = { exposureGraph, exposures, updated_at: new Date().toISOString() };
+
+      try {
+        await kvPutProfile(env, user_id, payload);
+      } catch (e) {
+        return json({ error: "Failed to store profile", details: String(e?.message || e) }, 500);
+      }
+
+      return json({ user_id, ...payload });
+    }
+
+    // GET /api/bills/personalized?user_id=...&congress=118&limit=20&offset=0
+    if (url.pathname === "/api/bills/personalized" && request.method === "GET") {
+      const user_id = url.searchParams.get("user_id") || "demo_user";
+      const profile = await kvGetProfile(env, user_id);
+      if (!profile) return badRequest("No profile found. Call POST /api/profile/compile first.");
+
+      const userExposureTypes = new Set((profile.exposures || []).map((e) => e.type));
+
+      const bills = await fetchBillsForImpact(request.url, env, ctx);
+
+      const cards = bills.map((bill) => {
+        const det = deterministicTags(bill);
+        const topics = uniq([...(bill.topics || []), ...det.topics]);
+        const entities = uniq([...(bill.entities || []), ...det.entities]);
+
+        const matches = matchRules({
+          billTextLower: det.textLower,
+          billTopics: topics,
+          billEntities: entities,
+          userExposureTypes,
+        });
+
+        return scoreBillImpact(
+          { ...bill, topics, entities, geo_scope: bill.geo_scope || "federal", effective_dates: bill.effective_dates || [] },
+          matches
+        );
+      });
+
+      cards.sort((a, b) => b.impact_score - a.impact_score);
+      return json(cards.slice(0, 20), 200, { "X-Worker-Version": VERSION });
+    }
+
+    // GET /api/bills/impact/:bill_id?user_id=...
+    const impactMatch = url.pathname.match(/^\/api\/bills\/impact\/([^/]+)$/);
+    if (impactMatch && request.method === "GET") {
+      const user_id = url.searchParams.get("user_id") || "demo_user";
+      const profile = await kvGetProfile(env, user_id);
+      if (!profile) return badRequest("No profile found. Call POST /api/profile/compile first.");
+
+      const bill_id = decodeURIComponent(impactMatch[1]);
+      const userExposureTypes = new Set((profile.exposures || []).map((e) => e.type));
+
+      const bills = await fetchBillsForImpact(request.url, env, ctx);
+      const bill = bills.find((b) => String(b.bill_id) === bill_id);
+      if (!bill) return json({ error: "Bill not found", bill_id }, 404);
+
+      const det = deterministicTags(bill);
+      const topics = uniq([...(bill.topics || []), ...det.topics]);
+      const entities = uniq([...(bill.entities || []), ...det.entities]);
+
+      const matches = matchRules({
+        billTextLower: det.textLower,
+        billTopics: topics,
+        billEntities: entities,
+        userExposureTypes,
+      });
+
+      const card = scoreBillImpact(
+        { ...bill, topics, entities, geo_scope: bill.geo_scope || "federal", effective_dates: bill.effective_dates || [] },
+        matches
+      );
+
+      return json(card, 200, { "X-Worker-Version": VERSION });
+    }
+
+    // =========================
+    // Congress.gov (EXISTING)
+    // =========================
+    const CONGRESS_API_KEY = env.CONGRESS_API_KEY || null;
+
+    if (url.pathname === "/api/bills") {
+      if (!CONGRESS_API_KEY) return json({ error: "Missing CONGRESS_API_KEY" }, 500);
+
+      const congress = url.searchParams.get("congress") || "118";
+      const limit = url.searchParams.get("limit") || "20";
+      const offset = url.searchParams.get("offset") || "0";
+
+      const upstream =
+        `https://api.congress.gov/v3/bill/${encodeURIComponent(congress)}` +
+        `?format=json&limit=${encodeURIComponent(limit)}` +
+        `&offset=${encodeURIComponent(offset)}` +
+        `&api_key=${encodeURIComponent(CONGRESS_API_KEY)}`;
+
+      const cacheKeyUrl = `${url.origin}/__cache__/bills?v=${VERSION}&congress=${congress}&limit=${limit}&offset=${offset}`;
+
+      const res = await fetchWithCache(ctx, cacheKeyUrl, upstream, { method: "GET" }, 300);
+      const body = await readTextSafe(res);
+
+      return new Response(body, {
+        status: res.status,
+        headers: {
+          "Content-Type": "application/json; charset=utf-8",
+          ...CORS_HEADERS,
+          "Cache-Control": "public, max-age=300",
+          "X-Worker-Version": VERSION,
+        },
+      });
+    }
+
+    if (url.pathname === "/api/members") {
+      if (!CONGRESS_API_KEY) return json({ error: "Missing CONGRESS_API_KEY" }, 500);
+
+      const limit = url.searchParams.get("limit") || "250";
+      const offset = url.searchParams.get("offset") || "0";
+      const currentMember = url.searchParams.get("currentMember") || "true";
+
+      const upstream =
+        `https://api.congress.gov/v3/member` +
+        `?format=json&limit=${encodeURIComponent(limit)}` +
+        `&offset=${encodeURIComponent(offset)}` +
+        `&currentMember=${encodeURIComponent(currentMember)}` +
+        `&api_key=${encodeURIComponent(CONGRESS_API_KEY)}`;
+
+      const cacheKeyUrl = `${url.origin}/__cache__/members?v=${VERSION}&limit=${limit}&offset=${offset}&currentMember=${currentMember}`;
+
+      const res = await fetchWithCache(ctx, cacheKeyUrl, upstream, { method: "GET" }, 3600);
+      const body = await readTextSafe(res);
+
+      return new Response(body, {
+        status: res.status,
+        headers: {
+          "Content-Type": "application/json; charset=utf-8",
+          ...CORS_HEADERS,
+          "Cache-Control": "public, max-age=3600",
+          "X-Worker-Version": VERSION,
+        },
+      });
+    }
+
+    // =========================
+    // Federal Register (EXISTING)
+    // =========================
+    if (url.pathname === "/api/fedreg/recent") {
+      const days = Math.max(1, Math.min(30, Number(url.searchParams.get("days") || "3")));
+      const perPage = Math.max(1, Math.min(100, Number(url.searchParams.get("per_page") || "20")));
+      const page = Math.max(1, Number(url.searchParams.get("page") || "1"));
+      const type = (url.searchParams.get("type") || "").toUpperCase();
+
+      const now = new Date();
+      const start = new Date(now.getTime() - days * 24 * 60 * 60 * 1000);
+
+      const params = new URLSearchParams();
+      params.set("per_page", String(perPage));
+      params.set("page", String(page));
+      params.set("order", "newest");
+      setFedRegDateWindow(params, start.toISOString().slice(0, 10), now.toISOString().slice(0, 10));
+      if (type) params.append("conditions[type][]", type);
+      appendFedRegFields(params);
+
+      const upstream = `https://www.federalregister.gov/api/v1/documents.json?${params.toString()}`;
+      const cacheKeyUrl = `${url.origin}/__cache__/fedreg/recent?v=${VERSION}&${params.toString()}`;
+
+      const res = await fetchWithCache(ctx, cacheKeyUrl, upstream, { method: "GET" }, 600);
+      if (!res.ok) {
+        const err = await readJsonSafe(res);
+        return json(
+          { error: "Federal Register upstream error", upstreamStatus: res.status, upstream, details: err },
+          502,
+          { "X-Worker-Version": VERSION }
+        );
+      }
+
+      const body = await readTextSafe(res);
+      return new Response(body, {
+        status: 200,
+        headers: {
+          "Content-Type": "application/json; charset=utf-8",
+          ...CORS_HEADERS,
+          "Cache-Control": "public, max-age=600",
+          "X-Worker-Version": VERSION,
+        },
+      });
+    }
+
+    if (url.pathname === "/api/fedreg/search") {
+      const q = url.searchParams.get("q") || "";
+      if (!q.trim()) return badRequest("q is required", { example: "/api/fedreg/search?q=ai%20privacy" });
+
+      const perPage = Math.max(1, Math.min(100, Number(url.searchParams.get("per_page") || "20")));
+      const page = Math.max(1, Number(url.searchParams.get("page") || "1"));
+      const daysRaw = url.searchParams.get("days");
+      const days = daysRaw ? Math.max(1, Math.min(365, Number(daysRaw))) : null;
+
+      const agencyIds = (url.searchParams.get("agency_ids") || "")
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean);
+
+      const params = new URLSearchParams();
+      params.set("per_page", String(perPage));
+      params.set("page", String(page));
+      params.set("order", "relevance");
+      params.set("conditions[term]", q);
+
+      if (days) {
+        const now = new Date();
+        const start = new Date(now.getTime() - days * 24 * 60 * 60 * 1000);
+        setFedRegDateWindow(params, start.toISOString().slice(0, 10), now.toISOString().slice(0, 10));
+      }
+
+      for (const id of agencyIds) params.append("conditions[agencies][]", id);
+      appendFedRegFields(params);
+
+      const upstream = `https://www.federalregister.gov/api/v1/documents.json?${params.toString()}`;
+      const cacheKeyUrl = `${url.origin}/__cache__/fedreg/search?v=${VERSION}&${params.toString()}`;
+
+      const res = await fetchWithCache(ctx, cacheKeyUrl, upstream, { method: "GET" }, 600);
+      if (!res.ok) {
+        const err = await readJsonSafe(res);
+        return json(
+          { error: "Federal Register upstream error", upstreamStatus: res.status, upstream, details: err },
+          502,
+          { "X-Worker-Version": VERSION }
+        );
+      }
+
+      const body = await readTextSafe(res);
+      return new Response(body, {
+        status: 200,
+        headers: {
+          "Content-Type": "application/json; charset=utf-8",
+          ...CORS_HEADERS,
+          "Cache-Control": "public, max-age=600",
+          "X-Worker-Version": VERSION,
+        },
+      });
+    }
+
+    if (url.pathname === "/api/fedreg/agency") {
+      const perPage = Math.max(1, Math.min(100, Number(url.searchParams.get("per_page") || "20")));
+      const page = Math.max(1, Number(url.searchParams.get("page") || "1"));
+      const days = Math.max(1, Math.min(365, Number(url.searchParams.get("days") || "7")));
+
+      const agencyId = url.searchParams.get("id");
+      const agencySlug = url.searchParams.get("slug");
+      if (!agencyId && !agencySlug) {
+        return badRequest("id or slug is required", {
+          examples: ["/api/fedreg/agency?id=492", "/api/fedreg/agency?slug=environmental-protection-agency"],
+        });
+      }
+
+      const now = new Date();
+      const start = new Date(now.getTime() - days * 24 * 60 * 60 * 1000);
+
+      const params = new URLSearchParams();
+      params.set("per_page", String(perPage));
+      params.set("page", String(page));
+      params.set("order", "newest");
+      setFedRegDateWindow(params, start.toISOString().slice(0, 10), now.toISOString().slice(0, 10));
+
+      let resolvedId = agencyId;
+
+      if (!resolvedId) {
+        const lookup = `https://www.federalregister.gov/api/v1/agencies/${encodeURIComponent(agencySlug)}.json`;
+        const lookupCacheKey = `${url.origin}/__cache__/fedreg/agency_lookup?v=${VERSION}&slug=${encodeURIComponent(agencySlug)}`;
+
+        const agencyRes = await fetchWithCache(ctx, lookupCacheKey, lookup, { method: "GET" }, 86400);
+        if (!agencyRes.ok) {
+          const err = await readJsonSafe(agencyRes);
+          return json({ error: "Failed to resolve agency slug", details: err }, 502, { "X-Worker-Version": VERSION });
+        }
+        const agencyJson = await agencyRes.json().catch(() => null);
+        resolvedId = agencyJson?.id ? String(agencyJson.id) : null;
+        if (!resolvedId) return json({ error: "Resolved agency slug but missing id" }, 502, { "X-Worker-Version": VERSION });
+      }
+
+      params.append("conditions[agencies][]", resolvedId);
+      appendFedRegFields(params);
+
+      const upstream = `https://www.federalregister.gov/api/v1/documents.json?${params.toString()}`;
+      const cacheKeyUrl = `${url.origin}/__cache__/fedreg/agency?v=${VERSION}&${params.toString()}`;
+
+      const res = await fetchWithCache(ctx, cacheKeyUrl, upstream, { method: "GET" }, 600);
+      if (!res.ok) {
+        const err = await readJsonSafe(res);
+        return json(
+          { error: "Federal Register upstream error", upstreamStatus: res.status, upstream, details: err },
+          502,
+          { "X-Worker-Version": VERSION }
+        );
+      }
+
+      const body = await readTextSafe(res);
+      return new Response(body, {
+        status: 200,
+        headers: {
+          "Content-Type": "application/json; charset=utf-8",
+          ...CORS_HEADERS,
+          "Cache-Control": "public, max-age=600",
+          "X-Worker-Version": VERSION,
+        },
+      });
+    }
+
+    // =========================
+    // SEC EDGAR: Company Facts (EXISTING)
+    // =========================
+    if (url.pathname === "/api/sec/companyfacts") {
+      const cik = normalizeCIK(url.searchParams.get("cik"));
+      if (!cik) return badRequest("cik is required", { example: "/api/sec/companyfacts?cik=0000320193" });
+
+      const headers = {
+        "User-Agent": "CivicStack (contact: you@yourdomain.com)",
+        "Accept-Encoding": "gzip, deflate, br",
+        Accept: "application/json",
+      };
+
+      const upstream = `https://data.sec.gov/api/xbrl/companyfacts/CIK${cik}.json`;
+      const cacheKeyUrl = `${url.origin}/__cache__/sec/companyfacts?v=${VERSION}&cik=${cik}`;
+
+      const res = await fetchWithCache(ctx, cacheKeyUrl, upstream, { method: "GET", headers }, 86400);
+
+      if (!res.ok) {
+        const details = await readJsonSafe(res);
+        return json(
+          { error: "SEC Company Facts upstream error", upstreamStatus: res.status, upstream, details },
+          502,
+          { "X-Worker-Version": VERSION }
+        );
+      }
+
+      const body = await readTextSafe(res);
+      return new Response(body, {
+        status: 200,
+        headers: {
+          "Content-Type": "application/json; charset=utf-8",
+          ...CORS_HEADERS,
+          "Cache-Control": "public, max-age=86400",
+          "X-Worker-Version": VERSION,
+        },
+      });
+    }
+
+    // =========================
+    // US Census ACS5 (EXISTING)
+    // =========================
+    if (url.pathname === "/api/census/acs5") {
+      const CENSUS_API_KEY = env.CENSUS_API_KEY || null;
+      if (!CENSUS_API_KEY) return json({ error: "Missing CENSUS_API_KEY" }, 500);
+
+      const year = url.searchParams.get("year") || "2022";
+      const state = url.searchParams.get("state") || "06";
+      const county = url.searchParams.get("county") || "001";
+      const tract = url.searchParams.get("tract");
+      const blockGroup = url.searchParams.get("block_group");
+
+      const fields = url.searchParams.get("fields") || "NAME,B01003_001E,B19013_001E,B25001_001E,B25077_001E";
+
+      let forClause = "county:" + county;
+      let inClause = "state:" + state;
+
+      if (tract) {
+        forClause = `tract:${tract}`;
+        inClause = `state:${state}+county:${county}`;
+      }
+      if (tract && blockGroup) {
+        forClause = `block%20group:${blockGroup}`;
+        inClause = `state:${state}+county:${county}+tract:${tract}`;
+      }
+
+      const upstream =
+        `https://api.census.gov/data/${encodeURIComponent(year)}/acs/acs5` +
+        `?get=${encodeURIComponent(fields)}` +
+        `&for=${forClause}` +
+        `&in=${encodeURIComponent(inClause)}` +
+        `&key=${encodeURIComponent(CENSUS_API_KEY)}`;
+
+      const cacheKeyUrl = `${url.origin}/__cache__/census/acs5?v=${VERSION}&year=${year}&state=${state}&county=${county}&tract=${tract || ""}&bg=${blockGroup || ""}&fields=${encodeURIComponent(fields)}`;
+
+      const res = await fetchWithCache(ctx, cacheKeyUrl, upstream, { method: "GET" }, 86400);
+
+      if (!res.ok) {
+        const details = await readJsonSafe(res);
+        return json(
+          { error: "Census ACS5 upstream error", upstreamStatus: res.status, upstream, details },
+          502,
+          { "X-Worker-Version": VERSION }
+        );
+      }
+
+      const body = await readTextSafe(res);
+      return new Response(body, {
+        status: 200,
+        headers: {
+          "Content-Type": "application/json; charset=utf-8",
+          ...CORS_HEADERS,
+          "Cache-Control": "public, max-age=86400",
+          "X-Worker-Version": VERSION,
+        },
+      });
+    }
+
+    // =========================
+    // FRED (EXISTING)
+    // =========================
+    if (url.pathname === "/api/fred/series") {
+      const FRED_API_KEY = env.FRED_API_KEY || null;
+      if (!FRED_API_KEY) return json({ error: "Missing FRED_API_KEY" }, 500);
+
+      const seriesId = url.searchParams.get("series_id");
+      if (!seriesId) return badRequest("series_id is required", { example: "/api/fred/series?series_id=UNRATE" });
+
+      const limit = url.searchParams.get("limit") || "24";
+      const sortOrder = url.searchParams.get("sort_order") || "desc";
+
+      const upstream =
+        `https://api.stlouisfed.org/fred/series/observations` +
+        `?series_id=${encodeURIComponent(seriesId)}` +
+        `&api_key=${encodeURIComponent(FRED_API_KEY)}` +
+        `&file_type=json` +
+        `&sort_order=${encodeURIComponent(sortOrder)}` +
+        `&limit=${encodeURIComponent(limit)}`;
+
+      const cacheKeyUrl = `${url.origin}/__cache__/fred/series?v=${VERSION}&series=${seriesId}&limit=${limit}&sort=${sortOrder}`;
+
+      const res = await fetchWithCache(ctx, cacheKeyUrl, upstream, { method: "GET" }, 3600);
+      if (!res.ok) {
+        const details = await readJsonSafe(res);
+        return json(
+          { error: "FRED upstream error", upstreamStatus: res.status, upstream, details },
+          502,
+          { "X-Worker-Version": VERSION }
+        );
+      }
+
+      const body = await readTextSafe(res);
+      return new Response(body, {
+        status: 200,
+        headers: {
+          "Content-Type": "application/json; charset=utf-8",
+          ...CORS_HEADERS,
+          "Cache-Control": "public, max-age=3600",
+          "X-Worker-Version": VERSION,
+        },
+      });
+    }
+
+    // =========================
+    // Google Civic (EXISTING FIXED)
+    // =========================
+    if (url.pathname === "/api/civic/representatives") {
+      const GOOGLE_CIVIC_API_KEY = env.GOOGLE_CIVIC_API_KEY || null;
+      if (!GOOGLE_CIVIC_API_KEY) return json({ error: "Missing GOOGLE_CIVIC_API_KEY" }, 500);
+
+      const address = url.searchParams.get("address");
+      if (!address || !address.trim()) {
+        return badRequest("address is required", { example: "/api/civic/representatives?address=San%20Francisco,%20CA" });
+      }
+
+      const upstream =
+        `https://www.googleapis.com/civicinfo/v2/representativeInfoByAddress` +
+        `?address=${encodeURIComponent(address)}` +
+        `&key=${encodeURIComponent(GOOGLE_CIVIC_API_KEY)}`;
+
+      const cacheKeyUrl = `${url.origin}/__cache__/civic/representatives?v=${VERSION}&address=${encodeURIComponent(address)}`;
+
+      const res = await fetchWithCache(ctx, cacheKeyUrl, upstream, { method: "GET" }, 86400);
+
+      if (!res.ok) {
+        const details = await readJsonSafe(res);
+        return json(
+          { error: "Google Civic upstream error", upstreamStatus: res.status, upstream, details },
+          502,
+          { "X-Worker-Version": VERSION }
+        );
+      }
+
+      const body = await readTextSafe(res);
+      return new Response(body, {
+        status: 200,
+        headers: {
+          "Content-Type": "application/json; charset=utf-8",
+          ...CORS_HEADERS,
+          "Cache-Control": "public, max-age=86400",
+          "X-Worker-Version": VERSION,
+        },
+      });
+    }
+
+    return json({ error: "Not found", path: url.pathname, version: VERSION }, 404);
+  },
+};
